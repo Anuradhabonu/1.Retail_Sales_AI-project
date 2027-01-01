@@ -3,10 +3,18 @@ import csv
 
 from datetime import datetime
 
-from sqlalchemy import *
+from sqlalchemy import (
+    create_engine,
+    Column,
+    Integer,
+    String,
+    Text,
+    DateTime,
+    Float,
+    ForeignKey
+)
+
 from sqlalchemy.orm import declarative_base, sessionmaker
-from sqlalchemy import DateTime
-from datetime import datetime
 
 # DATABASE
 
@@ -98,29 +106,17 @@ class LLMRunResult(Base):
     __tablename__ = "llm_run_results"
 
     id = Column(Integer, primary_key=True, index=True)
-
-    product_id = Column(Integer, nullable=False, index=True)
+    product_id = Column(Integer, nullable=False)
     product_name = Column(String, nullable=False)
-
-    input_text = Column(Text, nullable=False)
+    model_name = Column(
+        String,
+        nullable=False,
+        default="Qwen/Qwen2.5-0.5B-Instruct"
+    )
     answer = Column(Text, nullable=False)
-
-    model_name = Column(String, nullable=False)
-
-    input_tokens = Column(Integer, default=0)
-    output_tokens = Column(Integer, default=0)
-
-    attention_layers = Column(Integer, default=0)
-    model_parameters = Column(Integer, default=0)
-
-    kv_cache_used = Column(Boolean, default=False)
-
-    perplexity = Column(Float, nullable=True)
-    tokens_per_second = Column(Float, nullable=True)
-
+    input_text = Column(Text, nullable=False)
+    results = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
-
-# RAG RESULT
 
 class RAGRunResult(Base):
     __tablename__ = "rag_run_results"
@@ -197,3 +193,10 @@ def import_sales_csv(file_path):
 
     finally:
         db.close()
+
+
+import sqlite3
+
+con = sqlite3.connect("data/Retail_sales.db")
+
+print("Database updated successfully")

@@ -1,4 +1,8 @@
+import os
+import smtplib
 
+from email.message import EmailMessage
+from dotenv import load_dotenv
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -7,25 +11,70 @@ from sqlalchemy.orm import Session
 
 from database import get_db, Product, Cart, Order, User
 from auth import customer_only
-from email_notifications import send_email
+
+load_dotenv()
 
 router = APIRouter(prefix="/customer", tags=["Customer"])
 
 
+# EMAIL NOTIFICATION
+def send_email(to_email, subject, body):
+
+    email_address = os.getenv("EMAIL_ADDRESS")
+    email_password = os.getenv("EMAIL_PASSWORD")
+
+    if not to_email:
+        print("Email address not found")
+        return False
+
+    if not email_address or not email_password:
+        print("Email configuration missing")
+        return False
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = email_address
+    msg["To"] = to_email
+    msg.set_content(body)
+
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+            server.login(email_address, email_password)
+            server.send_message(msg)
+
+        print("Email Sent Successfully:", to_email)
+        return True
+
+    except Exception as e:
+        print("Email Error:", e)
+        return False
+
+
+# CART INPUT
 class CartData(BaseModel):
     product_id: int
     quantity: int = Field(ge=1)
 
 
+# VIEW PRODUCTS
 @router.get("/products")
-def view_products(db: Session = Depends(get_db), user=Depends(customer_only)):
+def view_products(
+    db: Session = Depends(get_db),
+    user=Depends(customer_only)
+):
     return db.query(Product).all()
 
 
+# ADD TO CART
 @router.post("/cart")
-def add_to_cart(data: CartData, db: Session = Depends(get_db), user=Depends(customer_only)):
-
-    product = db.query(Product).filter(Product.id == data.product_id).first()
+def add_to_cart(
+    data: CartData,
+    db: Session = Depends(get_db),
+    user=Depends(customer_only)
+):
+    product = db.query(Product).filter(
+        Product.id == data.product_id
+    ).first()
 
     if not product:
         raise HTTPException(404, "Product Not Found")
@@ -46,7 +95,9 @@ def add_to_cart(data: CartData, db: Session = Depends(get_db), user=Depends(cust
     send_email(
         user.email,
         "Product Added To Cart",
-        f"Product: {product.name}\nQuantity: {cart.quantity}\nPrice: {product.price}"
+        f"Product: {product.name}\n"
+        f"Quantity: {cart.quantity}\n"
+        f"Price: {product.price}"
     )
 
     return {
@@ -57,15 +108,23 @@ def add_to_cart(data: CartData, db: Session = Depends(get_db), user=Depends(cust
     }
 
 
+# VIEW CART
 @router.get("/cart")
-def view_cart(db: Session = Depends(get_db), user=Depends(customer_only)):
-
-    carts = db.query(Cart).filter(Cart.user_id == user.id).all()
+def view_cart(
+    db: Session = Depends(get_db),
+    user=Depends(customer_only)
+):
+    carts = db.query(Cart).filter(
+        Cart.user_id == user.id
+    ).all()
 
     result = []
 
     for cart in carts:
-        product = db.query(Product).filter(Product.id == cart.product_id).first()
+
+        product = db.query(Product).filter(
+            Product.id == cart.product_id
+        ).first()
 
         result.append({
             "cart_id": cart.id,
@@ -77,9 +136,13 @@ def view_cart(db: Session = Depends(get_db), user=Depends(customer_only)):
     return result
 
 
+# DELETE CART
 @router.delete("/cart/{cart_id}")
-def delete_cart(cart_id: int, db: Session = Depends(get_db), user=Depends(customer_only)):
-
+def delete_cart(
+    cart_id: int,
+    db: Session = Depends(get_db),
+    user=Depends(customer_only)
+):
     cart = db.query(Cart).filter(
         Cart.id == cart_id,
         Cart.user_id == user.id
@@ -88,7 +151,10 @@ def delete_cart(cart_id: int, db: Session = Depends(get_db), user=Depends(custom
     if not cart:
         raise HTTPException(404, "Cart Not Found")
 
-    product = db.query(Product).filter(Product.id == cart.product_id).first()
+    product = db.query(Product).filter(
+        Product.id == cart.product_id
+    ).first()
+
     product_name = product.name if product else "Product"
 
     db.delete(cart)
@@ -103,10 +169,16 @@ def delete_cart(cart_id: int, db: Session = Depends(get_db), user=Depends(custom
     return {"message": "Cart Deleted Successfully"}
 
 
+# PLACE ORDER
 @router.post("/orders")
-def save_order(data: CartData, db: Session = Depends(get_db), user=Depends(customer_only)):
-
-    product = db.query(Product).filter(Product.id == data.product_id).first()
+def save_order(
+    data: CartData,
+    db: Session = Depends(get_db),
+    user=Depends(customer_only)
+):
+    product = db.query(Product).filter(
+        Product.id == data.product_id
+    ).first()
 
     if not product:
         raise HTTPException(404, "Product Not Found")
@@ -131,6 +203,7 @@ def save_order(data: CartData, db: Session = Depends(get_db), user=Depends(custo
     db.commit()
     db.refresh(order)
 
+    # CUSTOMER EMAIL
     send_email(
         user.email,
         "Order Placed Successfully",
@@ -141,7 +214,10 @@ def save_order(data: CartData, db: Session = Depends(get_db), user=Depends(custo
         f"Delivery Date: {order.delivery_date}"
     )
 
-    admins = db.query(User).filter(User.role == "admin").all()
+    # ADMIN EMAIL
+    admins = db.query(User).filter(
+        User.role == "admin"
+    ).all()
 
     for admin in admins:
         send_email(
@@ -165,14 +241,24 @@ def save_order(data: CartData, db: Session = Depends(get_db), user=Depends(custo
     }
 
 
+# VIEW CUSTOMER ORDERS
 @router.get("/orders")
-def view_orders(db: Session = Depends(get_db), user=Depends(customer_only)):
-    return db.query(Order).filter(Order.user_id == user.id).all()
+def view_orders(
+    db: Session = Depends(get_db),
+    user=Depends(customer_only)
+):
+    return db.query(Order).filter(
+        Order.user_id == user.id
+    ).all()
 
 
+# DELETE ORDER
 @router.delete("/orders/{order_id}")
-def delete_order(order_id: int, db: Session = Depends(get_db), user=Depends(customer_only)):
-
+def delete_order(
+    order_id: int,
+    db: Session = Depends(get_db),
+    user=Depends(customer_only)
+):
     order = db.query(Order).filter(
         Order.id == order_id,
         Order.user_id == user.id
@@ -181,29 +267,39 @@ def delete_order(order_id: int, db: Session = Depends(get_db), user=Depends(cust
     if not order:
         raise HTTPException(404, "Order Not Found")
 
-    product = db.query(Product).filter(Product.id == order.product_id).first()
+    product = db.query(Product).filter(
+        Product.id == order.product_id
+    ).first()
+
     product_name = product.name if product else "Product"
 
     if product:
         product.quantity += order.quantity
 
+    order_id_value = order.id
+
     db.delete(order)
     db.commit()
 
+    # CUSTOMER EMAIL
     send_email(
         user.email,
         "Order Deleted",
-        f"Order ID: {order.id}\nProduct: {product_name}"
+        f"Order ID: {order_id_value}\n"
+        f"Product: {product_name}"
     )
 
-    admins = db.query(User).filter(User.role == "admin").all()
+    # ADMIN EMAIL
+    admins = db.query(User).filter(
+        User.role == "admin"
+    ).all()
 
     for admin in admins:
         send_email(
             admin.email,
             "Order Deleted",
             f"Customer: {user.email}\n"
-            f"Order ID: {order.id}\n"
+            f"Order ID: {order_id_value}\n"
             f"Product: {product_name}"
         )
 

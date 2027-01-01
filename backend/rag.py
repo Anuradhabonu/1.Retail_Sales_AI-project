@@ -32,7 +32,7 @@ def get_model():
 
 
 # DATABASE
-def get_db():
+def get_db():  
     db = SessionLocal()
     try:
         yield db
@@ -50,7 +50,7 @@ class RAGInput(BaseModel):
 def keywords(text):
     return set(re.findall(r"\b[a-z0-9]+\b", text.lower()))
 
-
+  
 # RAG QUERY
 @router.post("/query/{product_id}")
 def query_rag(
@@ -105,7 +105,7 @@ def query_rag(
             texts,
             normalize_embeddings=True
         )
-
+ 
         query_vector = embedding_model.encode(
             data.query,
             normalize_embeddings=True
@@ -113,7 +113,7 @@ def query_rag(
 
         # COSINE SIMILARITY
         cosine = np.dot(vectors, query_vector)
-
+   
         # KEYWORD SCORING
         query_words = keywords(data.query)
 

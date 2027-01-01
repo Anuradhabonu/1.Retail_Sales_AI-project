@@ -1,4 +1,8 @@
 import os
+import smtplib
+
+from email.message import EmailMessage
+from dotenv import load_dotenv
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -6,11 +10,46 @@ from sqlalchemy.orm import Session
 
 from database import get_db, Product, Cart, Order, User
 from auth import admin_only
-from email_notifications import send_email
+
+load_dotenv()
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
 
 
+# EMAIL NOTIFICATION
+def send_email(to_email, subject, body):
+
+    email_address = os.getenv("EMAIL_ADDRESS")
+    email_password = os.getenv("EMAIL_PASSWORD")
+
+    if not to_email:
+        print("Email address not found")
+        return False
+
+    if not email_address or not email_password:
+        print("Email configuration missing")
+        return False
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = email_address
+    msg["To"] = to_email
+    msg.set_content(body)
+
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+            server.login(email_address, email_password)
+            server.send_message(msg)
+
+        print("Email Sent Successfully:", to_email)
+        return True
+
+    except Exception as e:
+        print("Email Error:", e)
+        return False
+
+
+# PRODUCT INPUT
 class ProductData(BaseModel):
     name: str
     description: str
@@ -22,13 +61,13 @@ class StockData(BaseModel):
     quantity: int = Field(ge=1)
 
 
+# ADD PRODUCT
 @router.post("/products")
 def add_product(
     data: ProductData,
     db: Session = Depends(get_db),
     user=Depends(admin_only)
 ):
-
     product = Product(
         name=data.name,
         description=data.description,
@@ -40,25 +79,20 @@ def add_product(
     db.commit()
     db.refresh(product)
 
-    
     send_email(
         user.email,
-        "Product Added Successfully",
-        f"New product added successfully.\n\n"
+        "Product Added",
         f"Product: {product.name}\n"
-        f"Price: {product.price}\n"
         f"Quantity: {product.quantity}"
     )
 
     return {
         "message": "Product Added Successfully",
-        "product_id": product.id,
-        "name": product.name,
-        "quantity": product.quantity
+        "product": product.name
     }
 
 
-
+# VIEW PRODUCTS
 @router.get("/products")
 def view_products(
     db: Session = Depends(get_db),
@@ -67,7 +101,7 @@ def view_products(
     return db.query(Product).all()
 
 
-
+# UPDATE STOCK
 @router.put("/products/{product_id}/stock")
 def update_stock(
     product_id: int,
@@ -75,7 +109,6 @@ def update_stock(
     db: Session = Depends(get_db),
     user=Depends(admin_only)
 ):
-
     product = db.query(Product).filter(
         Product.id == product_id
     ).first()
@@ -84,32 +117,25 @@ def update_stock(
         raise HTTPException(404, "Product Not Found")
 
     product.quantity = data.quantity
-
     db.commit()
 
-    
     send_email(
         user.email,
         "Stock Updated",
-        f"Product stock updated successfully.\n\n"
         f"Product: {product.name}\n"
-        f"New Quantity: {product.quantity}"
+        f"Quantity: {product.quantity}"
     )
 
-    return {
-        "message": "Stock Updated",
-        "quantity": product.quantity
-    }
+    return {"message": "Stock Updated Successfully"}
 
 
-
+# DELETE PRODUCT
 @router.delete("/products/{product_id}")
 def delete_product(
     product_id: int,
     db: Session = Depends(get_db),
     user=Depends(admin_only)
 ):
-
     product = db.query(Product).filter(
         Product.id == product_id
     ).first()
@@ -117,18 +143,17 @@ def delete_product(
     if not product:
         raise HTTPException(404, "Product Not Found")
 
-    used = db.query(Cart).filter(
+    if db.query(Cart).filter(
         Cart.product_id == product_id
-    ).first()
+    ).first():
+        raise HTTPException(400, "Product Already in Cart")
 
-    ordered = db.query(Order).filter(
+    if db.query(Order).filter(
         Order.product_id == product_id
-    ).first()
+    ).first():
+        raise HTTPException(400, "Product Already Ordered")
 
-    if used or ordered:
-        raise HTTPException(400, "Product Already Used")
-
-    product_name = product.name
+    name = product.name
 
     db.delete(product)
     db.commit()
@@ -136,20 +161,18 @@ def delete_product(
     send_email(
         user.email,
         "Product Deleted",
-        f"Product deleted successfully.\n\n"
-        f"Product: {product_name}"
+        f"Product: {name} deleted successfully"
     )
 
     return {"message": "Product Deleted Successfully"}
 
 
-
+# VIEW CARTS
 @router.get("/carts")
 def view_carts(
     db: Session = Depends(get_db),
     user=Depends(admin_only)
 ):
-
     carts = db.query(Cart).all()
 
     result = []
@@ -174,7 +197,7 @@ def view_carts(
     return result
 
 
-
+# VIEW ORDERS
 @router.get("/orders")
 def view_orders(
     db: Session = Depends(get_db),

@@ -1,22 +1,32 @@
-
-import time
+import json
 import math
+import time
 import torch
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from transformers import AutoTokenizer, AutoModelForCausalLM
 
-from database import SessionLocal, Product, Order, LLMRunResult
+from database import SessionLocal, LLMRunResult, Product
 from auth import admin_only, customer_only
+
 
 router = APIRouter(prefix="/llm", tags=["LLM"])
 
 MODEL_NAME = "Qwen/Qwen2.5-0.5B-Instruct"
 
-tokenizer = None
-model = None
+device = "cuda" if torch.cuda.is_available() else "cpu"
+
+tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+
+model = AutoModelForCausalLM.from_pretrained(
+    MODEL_NAME,
+    attn_implementation="eager",
+    torch_dtype=torch.float32
+).to(device)
+
+model.eval()
 
 
 def get_db():
@@ -27,148 +37,112 @@ def get_db():
         db.close()
 
 
-def load_model():
-    global tokenizer, model
-
-    if tokenizer is None:
-        tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-
-    if model is None:
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-
-        model = AutoModelForCausalLM.from_pretrained(
-            MODEL_NAME,
-            torch_dtype=torch.float32,
-            attn_implementation="eager"
-        )
-
-        model.to(device)
-        model.eval()
-
-    return tokenizer, model
-
-
 class LLMInput(BaseModel):
-    input_text: str = Field(min_length=2, max_length=1000)
+    product_id: int
+    input_text: str
 
 
-@router.post("/run/{product_id}")
+# ADMIN - RUN LLM
+@router.post("/run")
 def run_llm(
-    product_id: int,
     data: LLMInput,
     db: Session = Depends(get_db),
-    user=Depends(admin_only)
+    admin=Depends(admin_only)
 ):
+
     try:
-        tok, llm = load_model()
+        start = time.time()
 
         product = db.query(Product).filter(
-            Product.id == product_id
+            Product.id == data.product_id
         ).first()
 
         if not product:
-            raise HTTPException(404, "Product not found")
+            raise HTTPException(
+                status_code=404,
+                detail="Product not found"
+            )
 
-        orders = db.query(Order).filter(
-            Order.product_id == product_id
-        ).all()
+        text = data.input_text
 
-        total_orders = len(orders)
-        total_quantity = sum(o.quantity or 0 for o in orders)
-        total_sales = sum(float(o.total_price or 0) for o in orders)
+        # 1. TOKENIZATION
+        inputs = tokenizer(
+            text,
+            return_tensors="pt"
+        ).to(device)
 
-        context = f"""
-        Product: {product.name}
-        Price: {product.price}
-        Total Orders: {total_orders}
-        Total Quantity: {total_quantity}
-        Total Sales: {total_sales}
+        token_count = inputs["input_ids"].shape[1]
 
-        Question: {data.input_text}
-        """
+        # 2. SELF ATTENTION
+        with torch.no_grad():
 
-        prompt = tok.apply_chat_template(
-            [
-                {"role": "system", "content": "You are a retail sales assistant. Use only the given database information."},
-                {"role": "user", "content": context}
-            ],
-            tokenize=False,
-            add_generation_prompt=True
-        )
-
-        inputs = tok(prompt, return_tensors="pt").to(llm.device)
-        input_tokens = inputs["input_ids"].shape[1]
-
-        start = time.time()
-
-        with torch.inference_mode():
-
-            output = llm(
+            outputs = model(
                 **inputs,
                 output_attentions=True,
                 use_cache=True
             )
 
-            attention_layers = len(output.attentions or [])
-            kv_cache_used = output.past_key_values is not None
+        attention = outputs.attentions[-1]
 
-            generated = llm.generate(
+        attention_score = attention.mean().item()
+
+        # 3. MODEL WEIGHTS
+        parameters = sum(
+            p.numel() for p in model.parameters()
+        )
+
+        # 4. KV CACHE
+        kv_cache = outputs.past_key_values
+
+        kv_layers = len(kv_cache) if kv_cache else 0
+
+        # 5. PERPLEXITY
+        with torch.no_grad():
+
+            loss_output = model(
                 **inputs,
-                max_new_tokens=150,
-                do_sample=False,
-                use_cache=True,
-                pad_token_id=tok.eos_token_id
+                labels=inputs["input_ids"]
             )
 
-        generation_time = max(time.time() - start, 0.001)
+            loss = loss_output.loss.item()
 
-        answer_ids = generated[0][input_tokens:]
-        output_tokens = len(answer_ids)
+            perplexity = math.exp(min(loss, 20))
 
-        answer = tok.decode(
-            answer_ids,
-            skip_special_tokens=True
-        )
+        execution_time = time.time() - start
 
-        perplexity = None
+        results = {
+            "tokenization": {
+                "token_count": token_count
+            },
 
-        if output_tokens > 0:
-            labels = generated.clone()
-            labels[:, :input_tokens] = -100
+            "self_attention": {
+                "attention_score": attention_score
+            },
 
-            with torch.inference_mode():
-                result = llm(
-                    input_ids=generated,
-                    labels=labels,
-                    use_cache=False
-                )
+            "model_weights": {
+                "parameters": parameters
+            },
 
-            loss = result.loss.item()
+            "kv_cache": {
+                "created": kv_cache is not None,
+                "layers": kv_layers
+            },
 
-            if math.isfinite(loss) and loss < 20:
-                perplexity = round(math.exp(loss), 4)
+            "perplexity": {
+                "loss": loss,
+                "score": perplexity
+            },
 
-        tokens_per_second = round(
-            output_tokens / generation_time, 2
-        )
-
-        model_parameters = sum(
-            p.numel() for p in llm.parameters()
-        )
+            "execution_time": execution_time
+        }
 
         record = LLMRunResult(
-            product_id=product_id,
+            product_id=product.id,
             product_name=product.name,
-            input_text=data.input_text,
-            answer=answer,
             model_name=MODEL_NAME,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            attention_layers=attention_layers,
-            model_parameters=model_parameters,
-            kv_cache_used=kv_cache_used,
-            perplexity=perplexity,
-            tokens_per_second=tokens_per_second
+            input_text=text,
+            answer="LLM skills analysis completed",
+            results=json.dumps(results)
         )
 
         db.add(record)
@@ -176,71 +150,92 @@ def run_llm(
         db.refresh(record)
 
         return {
-            "status": "success",
-            "answer": answer,
-            "llm_skills": {
-                "tokenization": input_tokens,
-                "attention": attention_layers,
-                "model_weights": model_parameters,
-                "kv_cache": kv_cache_used,
-                "perplexity": perplexity,
-                "throughput": tokens_per_second
-            },
-            "database_data": {
-                "total_orders": total_orders,
-                "total_quantity": total_quantity,
-                "total_sales": total_sales
-            },
-            "saved_result_id": record.id
+            "message": "LLM executed successfully",
+            "training_id": record.id,
+            "product_name": product.name,
+            "model_name": MODEL_NAME,
+            "results": results
         }
 
     except HTTPException:
+        db.rollback()
         raise
 
     except Exception as e:
         db.rollback()
-        raise HTTPException(500, detail=str(e))
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
 
 
-@router.get("/admin/view")
-def admin_view_llm(
+# ADMIN - VIEW RESULTS
+@router.get("/admin/results")
+def admin_results(
     db: Session = Depends(get_db),
-    user=Depends(admin_only)
+    admin=Depends(admin_only)
 ):
-    return db.query(LLMRunResult).order_by(
-        LLMRunResult.id.desc()
-    ).all()
+
+    records = db.query(LLMRunResult).all()
+
+    return [
+        {
+            "id": r.id,
+            "product_id": r.product_id,
+            "product_name": r.product_name,
+            "model_name": r.model_name,
+            "input_text": r.input_text,
+            "answer": r.answer,
+            "results": json.loads(r.results)
+        }
+        for r in records
+    ]
 
 
-@router.get("/customer/view")
-def customer_view_llm(
+# CUSTOMER - VIEW RESULTS
+@router.get("/customer/results")
+def customer_results(
     db: Session = Depends(get_db),
-    user=Depends(customer_only)
+    customer=Depends(customer_only)
 ):
-    return db.query(LLMRunResult).filter(
-        LLMRunResult.user_id == user.id
-    ).order_by(
-        LLMRunResult.id.desc()
-    ).all()
+
+    records = db.query(LLMRunResult).all()
+
+    return [
+        {
+            "id": r.id,
+            "product_id": r.product_id,
+            "product_name": r.product_name,
+            "model_name": r.model_name,
+            "input_text": r.input_text,
+            "answer": r.answer,
+            "results": json.loads(r.results)
+        }
+        for r in records
+    ]
 
 
-@router.delete("/admin/delete/{result_id}")
-def admin_delete_llm(
+# ADMIN - DELETE RESULT
+@router.delete("/delete/{result_id}")
+def delete_result(
     result_id: int,
     db: Session = Depends(get_db),
-    user=Depends(admin_only)
+    admin=Depends(admin_only)
 ):
-    result = db.query(LLMRunResult).filter(
+
+    record = db.query(LLMRunResult).filter(
         LLMRunResult.id == result_id
     ).first()
 
-    if not result:
-        raise HTTPException(404, "LLM result not found")
+    if not record:
+        raise HTTPException(
+            status_code=404,
+            detail="Result not found"
+        )
 
-    db.delete(result)
+    db.delete(record)
     db.commit()
 
     return {
-        "status": "success",
         "message": "LLM result deleted successfully"
     }
